@@ -52,9 +52,9 @@ export default {
     },
   },
   watch: {
-    values: {
-      handler: function () {
-        this.$emit('set-query-values', this.queryValues);
+    queryValues: {
+      handler: function (queryValues) {
+        this.$emit('set-query-values', queryValues);
       },
       deep: true,
     },

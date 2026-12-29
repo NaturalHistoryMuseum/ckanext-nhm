@@ -2,18 +2,24 @@
   <div class="flex-container flex-column flex-center">
     <div class="flex-container flex-center" v-if="comparisonType === 'point'">
       <input
-        type="text"
+        type="number"
         title="Latitude"
-        v-model="values.point.latitude"
-        size="3"
+        v-model.number="values.point.latitude"
+        min="-90"
+        max="90"
+        step="any"
+        aria-describedby="geo-error"
         @keyup.enter="pressedEnter"
       />
       <span>,</span>
       <input
-        type="text"
+        type="number"
         title="Longitude"
-        v-model="values.point.longitude"
-        size="3"
+        v-model.number="values.point.longitude"
+        min="-180"
+        max="180"
+        step="any"
+        aria-describedby="geo-error"
         @keyup.enter="pressedEnter"
       />
       <label for="radius">±</label>
@@ -88,21 +94,31 @@
       </div>
       <textarea
         v-model="pastedGeoJson"
+        aria-label="MultiPolygon coordinates"
+        aria-describedby="geo-error"
+        @input="areaError = 'Click Set to apply these coordinates.'"
         v-if="useGeoJson"
         placeholder="Paste a list of MultiPolygon coordinates, e.g. [[[[1, 1], [0, 0], [1, 0], [1, 1]]]]"
       >
       </textarea>
-      <button @click="parseGeoJson" class="btn btn-primary">Set</button>
+      <button v-if="useGeoJson" @click="parseGeoJson" class="btn btn-primary">
+        Set
+      </button>
     </div>
-    <div id="mapdisplay" v-if="comparisonType !== 'named_area'"></div>
+    <small id="geo-error" role="alert">{{ validationError }}</small>
+    <div id="mapdisplay" v-show="comparisonType !== 'named_area'"></div>
   </div>
 </template>
 
 <script>
 import BaseEditor from './BaseEditor.vue';
+import { validMultiPolygon, validPosition } from './geo';
 import L from 'leaflet';
 import { mapState } from 'vuex';
 import * as d3 from 'd3-collection';
+
+const invalidArea =
+  'Use closed rings of [longitude, latitude] pairs within [-180, 180] and [-90, 90].';
 
 export default {
   extends: BaseEditor,
@@ -140,6 +156,7 @@ export default {
         },
       },
       pastedGeoJson: null,
+      areaError: null,
       currentPolygon: [],
       useGeoJson: false,
       mapInitialised: false,
@@ -147,6 +164,26 @@ export default {
   },
   computed: {
     ...mapState(['schema']),
+    validationError() {
+      if (this.comparisonType === 'point') {
+        const { longitude, latitude } = this.values.point;
+        if (!validPosition(longitude, latitude)) {
+          return 'Enter a latitude from -90 to 90 and a longitude from -180 to 180.';
+        }
+      }
+      if (this.comparisonType === 'custom_area') {
+        if (this.areaError) {
+          return this.areaError;
+        }
+        if (!validMultiPolygon(this.values.custom_area)) {
+          return 'Add at least three valid points to each polygon.';
+        }
+      }
+      return null;
+    },
+    queryValues() {
+      return this.validationError ? null : this.values[this.comparisonType];
+    },
     radiusUnits() {
       return this.schema.raw.definitions.term.properties.geo_point.properties
         .radius_unit.enum;
@@ -189,14 +226,26 @@ export default {
 
       if (this.comparisonType !== 'custom_area') {
         d3.keys(this.values[this.comparisonType]).forEach((k) => {
+          let value = existing.content[k];
+          if (
+            ['latitude', 'longitude'].includes(k) &&
+            typeof value === 'string'
+          ) {
+            value = value.trim() ? Number(value) : null;
+          }
           this.$set(
             this.values[this.comparisonType],
             k,
-            existing.content[k] || null,
+            value == null ? null : value,
           );
         });
+      } else if (validMultiPolygon(existing.content)) {
+        this.$set(this.values, 'custom_area', existing.content.slice());
       } else {
-        this.$set(this.values, 'custom_area', existing.content);
+        // Keep malformed saved coordinates editable without sending them to Leaflet.
+        this.useGeoJson = true;
+        this.pastedGeoJson = JSON.stringify(existing.content);
+        this.areaError = invalidArea;
       }
 
       if (this.comparisonType === 'named_area') {
@@ -206,28 +255,59 @@ export default {
       }
     },
     setLatLng(event) {
+      if (!Number.isFinite(event.latlng.lng)) {
+        return;
+      }
+      const { lat, lng } = event.latlng.wrap();
+      if (!validPosition(lng, lat)) {
+        return;
+      }
       if (this.comparisonType === 'point') {
-        this.$set(this.values.point, 'latitude', event.latlng.lat);
-        this.$set(this.values.point, 'longitude', event.latlng.lng);
+        this.$set(this.values.point, 'latitude', lat);
+        this.$set(this.values.point, 'longitude', lng);
       }
       if (this.comparisonType === 'custom_area') {
         if (this.useGeoJson) {
           return;
         }
-        let lnglat = [event.latlng.lng, event.latlng.lat];
-
-        if (this.currentPolygon.length === 0) {
-          // insert the first coordinates at the beginning and end of the polygon
-          // to make a loop
-          this.currentPolygon.push(lnglat);
-          this.currentPolygon.push(lnglat);
-        } else {
-          // insert at the penultimate position
-          this.currentPolygon.splice(this.currentPolygon.length - 1, 0, lnglat);
+        const ring = this.currentPolygon;
+        // Check both new edges, including the one that closes the ring.
+        if (
+          ring.length &&
+          [ring[0], ring[ring.length - 2]].some(
+            ([x]) => Math.abs(x - lng) > 180,
+          )
+        ) {
+          this.areaError =
+            'Split polygons at the date line before adding this point.';
+          return;
         }
-        this.$set(this.values.custom_area, this.values.custom_area.length - 1, [
-          this.currentPolygon,
-        ]);
+        this.areaError = null;
+
+        // Leaflet repeats the tiles but not the polygon. Keep it under the cursor.
+        if (
+          Math.abs(event.latlng.lng) > 180 &&
+          this.leafletMap.getBounds().contains(event.latlng)
+        ) {
+          const center = this.leafletMap.getCenter();
+          this.leafletMap.panTo(
+            [center.lat, center.lng + lng - event.latlng.lng],
+            { animate: false },
+          );
+        }
+
+        const polygons = this.values.custom_area;
+        const point = [lng, lat];
+        if (ring.length === 0) {
+          // Start a new ring without overwriting an existing or pasted polygon.
+          if (!polygons.length || polygons[polygons.length - 1].length) {
+            polygons.push([]);
+          }
+          ring.push(point, point);
+        } else {
+          ring.splice(ring.length - 1, 0, point);
+        }
+        this.$set(polygons, polygons.length - 1, [ring]);
       }
     },
     resetMap() {
@@ -241,20 +321,20 @@ export default {
       this.leafletMap.on('click', this.setLatLng);
     },
     parseGeoJson() {
-      if (this.pastedGeoJson === null) {
-        return;
-      }
-      let coords = [];
-      let cont = true;
+      let coords;
       try {
         coords = JSON.parse(this.pastedGeoJson);
       } catch (e) {
-        cont = false;
-        console.log('Invalid JSON.');
+        this.areaError = 'Enter valid JSON.';
+        return;
       }
-      if (cont) {
-        this.$set(this.values, 'custom_area', coords);
+      if (!validMultiPolygon(coords)) {
+        this.areaError = invalidArea;
+        return;
       }
+      this.areaError = null;
+      this.currentPolygon = [];
+      this.$set(this.values, 'custom_area', coords);
     },
     setGeoJson() {
       this.markers.custom_area.group.clearLayers();
@@ -274,11 +354,16 @@ export default {
       }
     },
     addPolygon() {
+      this.areaError = null;
       this.pastedGeoJson = null;
       this.currentPolygon = [];
       this.values.custom_area.push([]);
     },
     deletePolygon(index) {
+      this.areaError = null;
+      if (index === this.values.custom_area.length - 1) {
+        this.currentPolygon = [];
+      }
       this.$delete(this.values.custom_area, index);
     },
     initMap() {
@@ -296,7 +381,16 @@ export default {
       this.initMap();
     }
   },
+  activated() {
+    this.$emit('set-query-values', this.queryValues);
+  },
   watch: {
+    useGeoJson(enabled) {
+      if (!enabled) {
+        this.areaError = null;
+        this.pastedGeoJson = JSON.stringify(this.values.custom_area);
+      }
+    },
     comparisonType() {
       if (this.comparisonType === 'named_area') {
         return;
@@ -304,15 +398,15 @@ export default {
       if (this.mapInitialised) {
         this.resetMap();
       } else {
-        // give time for the DOM to load
-        setTimeout(this.initMap, 1000);
+        this.$nextTick(this.initMap);
       }
     },
     'values.point': {
       handler: function () {
-        let latLng = [this.values.point.latitude, this.values.point.longitude];
+        const { latitude, longitude } = this.values.point;
+        const latLng = [latitude, longitude];
 
-        if (latLng.some((x) => x === null || x === '')) {
+        if (!validPosition(longitude, latitude)) {
           this.markers.point.group.clearLayers();
           return;
         }
@@ -366,6 +460,7 @@ export default {
 <style scoped>
 input,
 select {
+  box-sizing: border-box;
   margin: 2px;
 }
 

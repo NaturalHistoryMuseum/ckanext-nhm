@@ -76,7 +76,12 @@
         />
       </div>
       <div class="query-submit">
-        <button @click="submitTerm" class="btn btn-primary no-icon">
+        <button
+          @click="submitTerm"
+          :disabled="!canSubmit"
+          :class="canSubmit ? 'btn-primary' : 'btn-disabled'"
+          class="btn no-icon"
+        >
           Save
         </button>
       </div>
@@ -122,10 +127,12 @@ export default {
       let existing = this.$store.getters['results/query/filters/getFilterById'](
         this.existingTermId,
       );
-      data.newFields = [...(existing.content.fields || [])];
       data.fieldType = existing.key.includes('_')
         ? existing.key.split('_')[0]
         : 'other';
+      if (data.fieldType !== 'geo') {
+        data.newFields = [...(existing.content.fields || [])];
+      }
       data.comparisonType = existing.key.slice(existing.key.indexOf('_') + 1);
       data.termName = existing.display.name;
     }
@@ -142,6 +149,9 @@ export default {
         schemaTerms.length === 1 &&
         (schemaTerms[0] === '' || schemaTerms[0] === null);
       return emptyTerms ? [] : schemaTerms;
+    },
+    canSubmit() {
+      return this.queryValues !== null;
     },
     queryType: function () {
       return this.fieldType !== 'other'
@@ -189,6 +199,9 @@ export default {
       this.$parent.showEditor = false;
     },
     submitTerm: function () {
+      if (!this.canSubmit) {
+        return;
+      }
       if (this.existingTermId !== undefined) {
         this.changeKey({ key: this.queryType, id: this.existingTermId });
         this.changeContent({ content: this.query, id: this.existingTermId });
@@ -206,7 +219,7 @@ export default {
       this.closeDialog();
     },
     resetQuery: function () {
-      this.queryValues = {};
+      this.queryValues = this.fieldType === 'geo' ? null : {};
     },
   },
   watch: {
